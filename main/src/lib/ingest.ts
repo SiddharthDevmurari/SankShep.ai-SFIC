@@ -10,6 +10,7 @@
  */
 
 import { chat, hasKey, isAbortError, isLocal, modelInfo, OwnKeyError, throwIfAborted, type ApiKeys, type ImageInput, type ModelRef } from './providers'
+import { LANGUAGES, OCR_CODES } from './languages'
 
 export type ImageReader = { method: 'vision'; ref: ModelRef } | { method: 'ocr' }
 
@@ -46,7 +47,10 @@ export async function readImages(
   reader: ImageReader,
   keys: ApiKeys,
   signal?: AbortSignal,
+  /** The language the user says the scan is written in (a name from lib/languages.ts); English is always read too. */
+  language = 'English',
 ): Promise<{ text: string; reader: ImageReader }> {
+  const scriptHint = language === 'English' ? '' : ` Its text is in ${language}, and may include English: transcribe each in its own script, never transliterated.`
   if (reader.method === 'vision') {
     try {
       const pages: string[] = []
@@ -55,7 +59,7 @@ export async function readImages(
           reader.ref,
           [
             { role: 'system', content: TRANSCRIBE_PROMPT },
-            { role: 'user', content: 'Extract the content of this image.', images: [image] },
+            { role: 'user', content: `Extract the content of this image.${scriptHint}`, images: [image] },
           ],
           keys,
           { maxTokens: 4096, temperature: 0.1, signal },
@@ -70,13 +74,23 @@ export async function readImages(
       console.warn('[ingest] vision read failed, falling back to on-device OCR:', err)
     }
   }
-  return { text: await ocr(images, signal), reader: { method: 'ocr' } }
+  return { text: await ocr(images, ocrLanguages(language), signal), reader: { method: 'ocr' } }
 }
 
-async function ocr(images: ImageInput[], signal?: AbortSignal): Promise<string> {
-  // Loaded on demand: the OCR engine and English model download only when an image needs them.
+/**
+ * Tesseract models for a scan: English, which official documents mix in, plus the chosen language.
+ * Only what is needed: each extra model is a download and slows every page.
+ */
+function ocrLanguages(language: string): string[] {
+  const code = LANGUAGES.find((l) => l.name === language)?.code
+  return code && code !== 'en' ? ['eng', OCR_CODES[code]] : ['eng']
+}
+
+async function ocr(images: ImageInput[], langs: string[], signal?: AbortSignal): Promise<string> {
+  // Loaded on demand: the OCR engine and its language models download only when an image needs them,
+  // and are kept in the browser's storage for the next scan.
   const { createWorker } = await import('tesseract.js')
-  const worker = await createWorker('eng')
+  const worker = await createWorker(langs)
   const pages: string[] = []
   try {
     for (const image of images) {
@@ -90,7 +104,7 @@ async function ocr(images: ImageInput[], signal?: AbortSignal): Promise<string> 
   }
   const text = pages.filter(Boolean).join('\n\n')
   if (!text) {
-    throw new Error('No readable text was found in the image. On-device OCR only reads printed text; charts, photos and handwriting need a vision model (Gemini, or an OpenRouter model that reads images).')
+    throw new Error('No readable text was found in the image. Check that “Language in this scan” matches the document. On-device OCR only reads printed text; charts, photos and handwriting need a vision model (Gemini, or an OpenRouter model that reads images).')
   }
   return text
 }

@@ -304,9 +304,18 @@ export async function chat(ref: ModelRef, messages: ChatMessage[], keys: ApiKeys
   throw new Error(`${info.name} is busy right now (overloaded or rate-limited). Wait a minute and generate again, or pick another model.`)
 }
 
-/** Reasoning models may put their scratch work inline; only the answer belongs in a draft. */
+/**
+ * Reasoning models may put their scratch work inline; only the answer belongs in a draft.
+ * gpt-oss also writes ranges and times with typographic spaces and hyphens (U+2011 non-breaking
+ * hyphen, U+202F narrow no-break space). The site's fonts lack them, so "21‑24 May" showed as
+ * "21.24 May"; plain hyphens and spaces read the same everywhere, in exports too.
+ */
 function stripThinking(text: string) {
-  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/[‐‑]/g, '-')
+    .replace(/[   ]/g, ' ')
+    .trim()
 }
 
 /** Groq and OpenRouter both speak the OpenAI chat-completions dialect. */

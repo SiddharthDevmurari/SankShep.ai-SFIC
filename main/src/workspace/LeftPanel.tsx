@@ -23,6 +23,8 @@ import {
 export interface LeftPanelConfig {
   content: string
   images: ImageInput[]
+  /** The language the image or scan is written in; OCR reads it alongside English. */
+  scanLanguage: string
   /** A link to read as the source; fetched when the run starts. */
   url?: string
   formats: OutputFormat[]
@@ -177,6 +179,8 @@ export function LeftPanel({ onGenerate, onStop, generating, onStatusChange }: Pr
   // An uploaded image, or a scanned PDF's pages; read at generate time.
   const [images, setImages] = useState<ImageInput[]>([])
   const [scanNote, setScanNote] = useState<string | null>(null)
+  // Kept across files: a team usually scans documents in the same language.
+  const [scanLanguage, setScanLanguage] = useState('English')
   // True while a PDF/DOCX is being turned into text; Generate waits for it.
   const [parsing, setParsing] = useState(false)
   // Bumped on every new file or clear, so a slow parse can't land on top of a newer choice.
@@ -474,7 +478,7 @@ export function LeftPanel({ onGenerate, onStop, generating, onStatusChange }: Pr
       : inputMode === 'file' ? uploadedFile?.name ?? null
       : null
     onGenerate({
-      content, images: sourceImages, url: url || undefined, formats, tone, customSchema, targetLanguage, inputType: inputMode, sourceName, audience,
+      content, images: sourceImages, scanLanguage, url: url || undefined, formats, tone, customSchema, targetLanguage, inputType: inputMode, sourceName, audience,
       // No keys in Private mode: nothing is sent to a provider.
       engine: local ? { mode: 'single', models: selectedRefs, keys: {} } : { mode: engineMode, models: selectedRefs, keys },
     })
@@ -625,6 +629,26 @@ export function LeftPanel({ onGenerate, onStop, generating, onStatusChange }: Pr
                       {dragOver ? 'Release to add this file' : 'Drop a file, or click to choose one'}
                     </p>
                     <p className="mt-1.5 text-[12.5px] text-ink-mute [text-wrap:balance]">PDF, DOCX, TXT, CSV, JSON or an image · up to 30 MB</p>
+                  </div>
+                )}
+                {/* Only for images and scanned PDFs: their text is read off the picture, and OCR needs the script. */}
+                {images.length > 0 && (
+                  <div className="sk-rise mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-xl border border-line bg-white px-3.5 py-2.5">
+                    <div className="min-w-0 flex-1 basis-40">
+                      <label htmlFor="ws-scan-language" className="block text-[13px] font-semibold text-ink">Language in this scan</label>
+                      <p id="ws-scan-language-hint" className="text-[12px] leading-snug text-ink-mute">English is always read too.</p>
+                    </div>
+                    <select
+                      id="ws-scan-language"
+                      aria-describedby="ws-scan-language-hint"
+                      value={scanLanguage}
+                      onChange={(e) => setScanLanguage(e.target.value)}
+                      className="h-11 min-w-0 max-w-full rounded-lg border border-line bg-paper-deep px-2.5 text-[13px] font-medium text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+                    >
+                      {LANGUAGES.map((l) => (
+                        <option key={l.code} value={l.name}>{l.code === 'en' ? 'English only' : `English + ${l.name} (${l.native})`}</option>
+                      ))}
+                    </select>
                   </div>
                 )}
               </div>

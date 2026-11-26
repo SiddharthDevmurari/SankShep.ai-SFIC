@@ -25,6 +25,7 @@ export function fileSlug(name: string) {
 /** Inline Markdown → plain words: bold, italics, code, links. */
 function stripInline(s: string) {
   return s
+    .replace(/<br\s*\/?>/gi, ' ')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/(\*\*|__)(.+?)\1/g, '$2')

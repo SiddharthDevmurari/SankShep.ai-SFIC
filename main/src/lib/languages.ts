@@ -18,5 +18,11 @@ export const LANGUAGES = [
 
 export type Lang = (typeof LANGUAGES)[number]['code']
 
+/** Tesseract's trained-data name for each language, for reading scans on the device (lib/ingest.ts). */
+export const OCR_CODES: Record<Lang, string> = {
+  en: 'eng', hi: 'hin', bn: 'ben', mr: 'mar', te: 'tel', ta: 'tam', gu: 'guj',
+  ur: 'urd', kn: 'kan', or: 'ori', ml: 'mal', pa: 'pan', as: 'asm',
+}
+
 /** Urdu is written right to left. */
 export const isRtl = (lang: Lang) => lang === 'ur'

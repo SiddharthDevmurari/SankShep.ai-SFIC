@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
-  ArrowUp, Check, CircleAlert, Copy, Download, Eye, Hourglass, Info, Lock, PenLine, ScrollText, Square, WandSparkles, X,
+  ArrowUp, Check, CircleAlert, Columns2, Copy, Download, Eye, Hourglass, Info, Lock, PenLine, ScrollText, Square, WandSparkles, X,
 } from 'lucide-react'
 import type { OutputFormat, FormatResult, ModelRun } from '../lib/pipeline'
 import { regenerateFormat } from '../lib/pipeline'
@@ -8,7 +8,8 @@ import { logActivity, previewOf, storedModel, withoutContent } from '../lib/acti
 import { isAbortError, isLocal, OwnKeyError, providerInfo, withoutKey, type ApiKeys } from '../lib/providers'
 import { KeyConsentDialog } from './KeyConsentDialog'
 import type { ToneOption } from '../lib/pipeline'
-import { RichText } from './RichText'
+import { RichText, renderInline } from './RichText'
+import { splitThread, tweetLength, TWEET_LIMIT } from './thread'
 import { NewsArticle } from './NewsArticle'
 import { StepNumber, toneLabel, type LeftPanelStatus } from './LeftPanel'
 import type { LiveStream, RunContext } from './TransformView'
@@ -58,17 +59,27 @@ function countWords(text: string) {
   return t ? t.split(/\s+/).length : 0
 }
 
+/** Where a draft's edits are kept: one entry per model (run index) and format. */
+const draftKey = (runIndex: number, format: OutputFormat) => `${runIndex}:${format}`
+const formatOfKey = (key: string) => key.slice(key.indexOf(':') + 1) as OutputFormat
+
+/** Compared models are named A, B, C in the order they were picked. */
+const modelLetter = (index: number) => String.fromCharCode(65 + index)
+
 export function RightPanel({ runs, runContext, parsedSource, tone, generating, selectedFormats, notice, onDismissNotice, status, onStop, canvasId, pendingFormats, stream }: Props) {
   const comparing = runs.length > 1
-  const results: Partial<Record<OutputFormat, FormatResult>> = runs[0]?.results ?? {}
   const [activeTab, setActiveTab] = useState<OutputFormat | null>(null)
+  // Comparing: the model whose draft the user chose for each format, opened like a single-model draft
+  // so it can be edited, refined and downloaded. A format with no choice shows the side-by-side view.
+  const [picked, setPicked] = useState<Partial<Record<OutputFormat, number>>>({})
   // Finished drafts open in Preview; Edit is one click away.
   const [viewMode, setViewMode] = useState<'editor' | 'mockup'>('mockup')
   const [showSource, setShowSource] = useState(false)
   const [copied, setCopied] = useState(false)
   const [refinement, setRefinement] = useState('')
   const [regenerating, setRegenerating] = useState(false)
-  const [localResults, setLocalResults] = useState<Partial<Record<OutputFormat, FormatResult>>>({})
+  // Edits and refinements, keyed by draftKey(run index, format), so each compared model keeps its own.
+  const [localResults, setLocalResults] = useState<Record<string, FormatResult>>({})
   const editorRef = useRef<HTMLTextAreaElement>(null)
 
   // A run that replaces the canvas replaces every draft; edits and refinements belong to the canvas they
@@ -77,27 +88,39 @@ export function RightPanel({ runs, runContext, parsedSource, tone, generating, s
   useEffect(() => {
     setLocalResults({})
     setViewMode('mockup')
+    setPicked({})
   }, [canvasId])
 
   // A format being written again (it had failed) sheds any local copy, so the new draft shows once it lands.
   useEffect(() => {
     if (!pendingFormats.length) return
-    setLocalResults((prev) => Object.fromEntries(Object.entries(prev).filter(([f]) => !pendingFormats.includes(f as OutputFormat))))
+    setLocalResults((prev) => Object.fromEntries(Object.entries(prev).filter(([key]) => !pendingFormats.includes(formatOfKey(key)))))
   }, [pendingFormats])
 
-  // Merge API results with locally-regenerated overrides
-  const merged: Partial<Record<OutputFormat, FormatResult>> = { ...results, ...localResults }
+  /** A model's draft for a format: its local edit or refinement when there is one, else what the run wrote. */
+  const resultFor = (runIndex: number, format: OutputFormat): FormatResult | undefined =>
+    localResults[draftKey(runIndex, format)] ?? runs[runIndex]?.results[format]
 
   // A refinement streaming from the local engine; the draft it replaces stays in `merged` until it lands.
   const [refineLive, setRefineLive] = useState<{ format: OutputFormat; text: string } | null>(null)
 
   // Determine active tab
   const isPending = (f: OutputFormat) => pendingFormats.includes(f)
-  const drafted = selectedFormats.filter((f) => merged[f] || runs.some((r) => r.results[f]))
+  const drafted = selectedFormats.filter((f) => runs.some((_, i) => resultFor(i, f)))
   const tabs = selectedFormats.filter((f) => isPending(f) || drafted.includes(f))
   const currentTab = activeTab && tabs.includes(activeTab) ? activeTab : tabs[0] ?? null
   const pendingTab = !!currentTab && isPending(currentTab)
-  const activeResult = currentTab && !pendingTab ? merged[currentTab] : null
+  // The run whose draft is open: always the only one, or the model chosen for this format when comparing.
+  const runIndex = comparing ? (currentTab ? picked[currentTab] ?? null : null) : 0
+  const showCompare = comparing && runIndex === null
+  const activeResult = currentTab && !pendingTab && runIndex !== null ? resultFor(runIndex, currentTab) ?? null : null
+  const pickDraft = (format: OutputFormat, index: number | null) =>
+    setPicked((prev) => {
+      const next = { ...prev }
+      if (index === null) delete next[format]
+      else next[format] = index
+      return next
+    })
   // Text still being written on this device, for a new draft or a refinement.
   const liveText = refineLive && refineLive.format === currentTab ? refineLive.text : activeResult?.live ? activeResult.output : null
   const isLive = liveText !== null
@@ -147,21 +170,25 @@ export function RightPanel({ runs, runContext, parsedSource, tone, generating, s
   const [localNotice, setLocalNotice] = useState<Notice | null>(null)
   useEffect(() => { setLocalNotice(null) }, [currentTab, runs])
 
-  const handleExport = async (kind: ExportKind) => {
-    if (!activeResult?.output || !currentTab) return
+  /** Downloads one draft. When comparing, the file name says which model wrote it ("…-model-b.md"). */
+  const exportDraft = async (kind: ExportKind, text: string, format: OutputFormat, index: number) => {
+    if (!text) return
     setLocalNotice(null)
-    const name = fileSlug(currentTab === 'PPT Presentation' ? 'Slide Deck' : currentTab)
+    const name = fileSlug(format === 'PPT Presentation' ? 'Slide Deck' : format) + (comparing ? `-model-${modelLetter(index).toLowerCase()}` : '')
     try {
       if (kind === 'pptx') {
-        saveFile(await buildPptx(activeResult.output, 'Slide Deck'), `${name}.pptx`)
+        saveFile(await buildPptx(text, 'Slide Deck'), `${name}.pptx`)
       } else if (kind === 'txt') {
-        saveFile(new Blob([toPlainText(activeResult.output)], { type: 'text/plain;charset=utf-8' }), `${name}.txt`)
+        saveFile(new Blob([toPlainText(text)], { type: 'text/plain;charset=utf-8' }), `${name}.txt`)
       } else {
-        saveFile(new Blob([activeResult.output], { type: 'text/markdown;charset=utf-8' }), `${name}.md`)
+        saveFile(new Blob([text], { type: 'text/markdown;charset=utf-8' }), `${name}.md`)
       }
     } catch (err) {
       setLocalNotice({ text: err instanceof Error ? err.message : String(err), kind: 'error' })
     }
+  }
+  const handleExport = async (kind: ExportKind) => {
+    if (activeResult?.output && currentTab && runIndex !== null) await exportDraft(kind, activeResult.output, currentTab, runIndex)
   }
 
   /* ─── Regenerate (independent — only this tab) ──────────────────────────── */
@@ -184,9 +211,11 @@ export function RightPanel({ runs, runContext, parsedSource, tone, generating, s
 
   /** `keys` defaults to the run's (or the ones the user allowed for it); after consent it is those minus the failing provider's. */
   const handleRegenerate = async (keys?: ApiKeys) => {
-    if (!currentTab || !activeResult || !refinement.trim() || regenerating || !runContext || streaming) return
+    if (!currentTab || !activeResult || runIndex === null || !refinement.trim() || regenerating || !runContext || streaming) return
     const useKeys = keys ?? allowedKeys ?? runContext.engine.keys
-    const ref = runs[0].ref
+    // The model that wrote the open draft: the only one, or the one chosen from a comparison.
+    const index = runIndex
+    const ref = runs[index].ref
     const local = isLocal(ref)
     setRegenerating(true)
     setLocalNotice(null)
@@ -238,8 +267,8 @@ export function RightPanel({ runs, runContext, parsedSource, tone, generating, s
     }
     // Private mode: History gets the counts, never the text.
     void logActivity(local ? withoutContent(entry) : entry)
-    // Only update the refined tab — all other tabs are untouched
-    setLocalResults((prev) => ({ ...prev, [tab]: result }))
+    // Only the refined draft changes: other tabs, and other models' drafts of this format, are untouched.
+    setLocalResults((prev) => ({ ...prev, [draftKey(index, tab)]: result }))
     setRefinement('')
   }
 
@@ -375,7 +404,7 @@ export function RightPanel({ runs, runContext, parsedSource, tone, generating, s
         <div role="tablist" aria-label="Generated formats" className="no-scrollbar flex max-w-full items-center gap-1 overflow-x-auto rounded-full bg-paper-deep/80 p-1 ring-1 ring-hair">
           {tabs.map((fmt) => {
             const writing = isPending(fmt)
-            const r = comparing ? runs.map((run) => run.results[fmt]).find((x) => x?.status === 'error') : merged[fmt]
+            const r = comparing ? runs.map((_, i) => resultFor(i, fmt)).find((x) => x?.status === 'error') : resultFor(0, fmt)
             const active = fmt === currentTab
             return (
               <button
@@ -409,13 +438,27 @@ export function RightPanel({ runs, runContext, parsedSource, tone, generating, s
             {refineLive ? 'Rewriting' : 'Writing'} on this device
             <span className="font-mono text-[12px] text-ink tabular-nums">{countWords(output).toLocaleString()} words</span>
           </p>
-        ) : comparing ? (
+        ) : showCompare ? (
           <p className="text-[13px] text-ink-mute">
             Comparing <span className="font-mono font-medium text-ink tabular-nums">{runs.length}</span> models
             {runContext?.imageReadBy && <> · image read with <span className="font-mono text-[12px] text-ink">{runContext.imageReadBy}</span></>}
           </p>
         ) : (
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* A draft chosen from a comparison: say whose it is, and go back to the side-by-side view. */}
+          {comparing && runIndex !== null && currentTab && (
+            <button
+              type="button"
+              onClick={() => pickDraft(currentTab, null)}
+              aria-label={`Model ${modelLetter(runIndex)} draft. Back to comparing all ${runs.length} models`}
+              title="Back to the side-by-side comparison"
+              className="flex h-10 items-center gap-2 rounded-full bg-white px-3.5 text-[12.5px] font-medium text-ink-soft ring-1 ring-hair transition-colors hover:text-ink hover:ring-ink/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+            >
+              <Columns2 className="h-4 w-4" aria-hidden />
+              Model {modelLetter(runIndex)}
+              <span className="hidden text-ink-mute sm:inline">· Compare all</span>
+            </button>
+          )}
           <div className="flex items-center gap-0.5 rounded-full bg-paper-deep/80 p-1 ring-1 ring-hair">
             {([['editor', 'Edit', PenLine], ['mockup', 'Preview', Eye]] as const).map(([mode, label, Icon]) => (
               <button
@@ -495,8 +538,15 @@ export function RightPanel({ runs, runContext, parsedSource, tone, generating, s
           format={currentTab}
           queue={stream ? (stream.writing === null && pendingFormats[0] === currentTab ? 'loading' : 'queued') : undefined}
         />
-      ) : comparing && currentTab ? (
-        <CompareView runs={runs} format={currentTab} />
+      ) : showCompare && currentTab ? (
+        <CompareView
+          runs={runs}
+          format={currentTab}
+          resultFor={resultFor}
+          onUse={(index) => pickDraft(currentTab, index)}
+          onExport={(kind, text, index) => exportDraft(kind, text, currentTab, index)}
+          exportOptions={exportOptions}
+        />
       ) : (
 
       <div className="flex min-h-0 flex-1">
@@ -561,10 +611,10 @@ export function RightPanel({ runs, runContext, parsedSource, tone, generating, s
                   ref={editorRef}
                   value={output}
                   onChange={(e) => {
-                    if (!currentTab) return
+                    if (!currentTab || runIndex === null) return
                     setLocalResults((prev) => ({
                       ...prev,
-                      [currentTab]: { ...activeResult!, output: e.target.value },
+                      [draftKey(runIndex, currentTab)]: { ...activeResult!, output: e.target.value },
                     }))
                   }}
                   aria-label={`${currentTab} draft`}
@@ -783,22 +833,34 @@ function MockupView({ format, content }: { format: OutputFormat; content: string
   if (format === 'News Article') return <NewsArticle text={content} className="px-8 py-10 sm:px-12 sm:py-12" />
 
   if (format === 'Twitter/X Post') {
-    const tweets = content.split(/\n\d+\//).filter(Boolean)
+    const tweets = splitThread(content)
+    const threaded = tweets.length > 1
     return (
       <div className="mx-auto max-w-[520px] space-y-3">
-        {tweets.map((tw, i) => (
-          <div key={i} className="sk-sheet rounded-2xl bg-white p-5">
-            <div className="flex items-center gap-2.5">
-              <BrandMark className="h-9 w-9 rounded-full" />
-              <div>
-                <p className="text-[13.5px] font-semibold text-ink">Sankshep.ai</p>
-                <p className="font-mono text-[10.5px] text-ink-mute">@sankshepai</p>
+        {tweets.map((tw, i) => {
+          // Posted with its "1/ " in front when it's part of a thread, so that counts toward the limit too.
+          const length = tweetLength(tw) + (threaded ? `${i + 1}/ `.length : 0)
+          const over = length - TWEET_LIMIT
+          return (
+            <div key={i} className="sk-sheet rounded-2xl bg-white p-5">
+              <div className="flex items-center gap-2.5">
+                <BrandMark className="h-9 w-9 rounded-full" />
+                <div>
+                  <p className="text-[13.5px] font-semibold text-ink">Sankshep.ai</p>
+                  <p className="font-mono text-[10.5px] text-ink-mute">@sankshepai</p>
+                </div>
+                {threaded && <span className="ml-auto font-mono text-[10.5px] text-ink-mute">{i + 1}/{tweets.length}</span>}
               </div>
-              <span className="ml-auto font-mono text-[10.5px] text-ink-mute">{i + 1}/{tweets.length}</span>
+              <p dir="auto" className="mt-3 text-[14.5px] leading-[1.65] text-ink [overflow-wrap:anywhere]">
+                {tw.split('\n').map((line, j) => <Fragment key={j}>{j > 0 && <br />}{renderInline(line)}</Fragment>)}
+              </p>
+              {/* X's own limit, counted the way X counts it; over the limit, it says by how much so it can be trimmed. */}
+              <p className={`mt-3 text-right font-mono text-[11px] tabular-nums ${over > 0 ? 'font-semibold text-red-700' : 'text-ink-mute'}`}>
+                {length} / {TWEET_LIMIT}{over > 0 && <span>, {over} over</span>}
+              </p>
             </div>
-            <p className="mt-3 text-[14.5px] leading-[1.65] text-ink">{tw.trim()}</p>
-          </div>
-        ))}
+          )
+        })}
       </div>
     )
   }
@@ -827,21 +889,46 @@ function MockupView({ format, content }: { format: OutputFormat; content: string
 /* ─── Model comparison ────────────────────────────────────────────────────── */
 
 /** One column per model for the chosen format, so the same brief can be read across models. */
-function CompareView({ runs, format }: { runs: ModelRun[]; format: OutputFormat }) {
+interface CompareViewProps {
+  runs: ModelRun[]
+  format: OutputFormat
+  /** Each model's current draft, edits and refinements included. */
+  resultFor: (runIndex: number, format: OutputFormat) => FormatResult | undefined
+  /** Opens that model's draft on its own, where it can be edited, refined and downloaded. */
+  onUse: (runIndex: number) => void
+  onExport: (kind: ExportKind, text: string, runIndex: number) => Promise<void>
+  exportOptions: { kind: ExportKind; label: string; hint: string }[]
+}
+
+function CompareView({ runs, format, resultFor, onUse, onExport, exportOptions }: CompareViewProps) {
   return (
     <div className="min-h-0 flex-1 overflow-auto bg-paper">
       <div className="grid gap-4 p-4 sm:p-6 md:auto-cols-[minmax(300px,1fr)] md:grid-flow-col">
         {runs.map((run, i) => (
-          <CompareColumn key={`${run.ref.provider}:${run.ref.model}`} run={run} format={format} letter={String.fromCharCode(65 + i)} />
+          <CompareColumn
+            key={`${run.ref.provider}:${run.ref.model}`}
+            run={run}
+            result={resultFor(i, format)}
+            letter={modelLetter(i)}
+            onUse={() => onUse(i)}
+            onExport={(kind, text) => onExport(kind, text, i)}
+            exportOptions={exportOptions}
+          />
         ))}
       </div>
     </div>
   )
 }
 
-function CompareColumn({ run, format, letter }: { run: ModelRun; format: OutputFormat; letter: string }) {
+function CompareColumn({ run, result, letter, onUse, onExport, exportOptions }: {
+  run: ModelRun
+  result: FormatResult | undefined
+  letter: string
+  onUse: () => void
+  onExport: (kind: ExportKind, text: string) => Promise<void>
+  exportOptions: { kind: ExportKind; label: string; hint: string }[]
+}) {
   const [copied, setCopied] = useState(false)
-  const result = run.results[format]
   const text = result?.status === 'success' ? result.output : ''
   const words = countWords(text)
 
@@ -867,7 +954,21 @@ function CompareColumn({ run, format, letter }: { run: ModelRun; format: OutputF
         <IconButton label={copied ? 'Copied' : `Copy model ${letter} draft`} onClick={copy}>
           {copied ? <Check className="h-4 w-4 text-green-600" /> : <Copy className="h-4 w-4" />}
         </IconButton>
+        <DownloadMenu options={exportOptions} onPick={(kind) => onExport(kind, text)} disabled={!text} />
       </header>
+      {/* The way out of the comparison: the chosen draft opens on its own to be edited, refined and downloaded. */}
+      {text && (
+        <div className="flex items-center justify-between gap-3 border-b border-hair px-5 py-2.5">
+          <p className="text-[12.5px] text-ink-mute">Prefer this one?</p>
+          <button
+            type="button"
+            onClick={onUse}
+            className="flex min-h-11 items-center rounded-lg bg-ink px-3.5 text-[13px] font-semibold text-paper transition-colors hover:bg-ink-soft focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-matcha/60"
+          >
+            Use model {letter}’s draft
+          </button>
+        </div>
+      )}
 
       {!result ? (
         <p className="px-5 py-8 text-[13.5px] text-ink-mute">This model wasn't asked for this format.</p>

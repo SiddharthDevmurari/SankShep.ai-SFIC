@@ -67,6 +67,8 @@ export const isLocalEngine = (engine: EngineConfig) => engine.models.some(isLoca
 export interface PipelineInput {
   content: string          // source text or file-extracted text (may be empty when images or a link carry the source)
   images?: ImageInput[]
+  /** The language the images are written in (a name from lib/languages.ts), so OCR loads that script. */
+  scanLanguage?: string
   url?: string             // a web page to read as the source
   formats: OutputFormat[]
   tone: ToneOption
@@ -150,7 +152,7 @@ async function ingestNode(input: PipelineInput): Promise<{ text: string; readBy:
   }
   let readBy: string | null = null
   if (input.images?.length) {
-    const read = await readImages(input.images, pickImageReader(input.engine.models, input.engine.keys), input.engine.keys, input.signal)
+    const read = await readImages(input.images, pickImageReader(input.engine.models, input.engine.keys), input.engine.keys, input.signal, input.scanLanguage)
     parts.push(read.text)
     readBy = describeReader(read.reader)
   }
@@ -225,6 +227,13 @@ const wordCount = (text: string) => text.match(/\S+/g)?.length ?? 0
 
 // ─── Node: Format Generator ──────────────────────────────────────────────────
 
+/**
+ * Shared by every drafting prompt (not translation, which is held to the source line by line).
+ * Format templates ask for sections such as statistics, risk ratings, timelines or owners; without
+ * this, a model fills the ones the source doesn't support with plausible inventions.
+ */
+const GROUNDING = `Use only facts stated in the source: every figure, date, amount, name, place, deadline, eligibility rule, phone number and link must appear in it exactly as written. Never invent statistics, quotes, references, people, owners or dates. If the source does not support a section the format asks for, leave that section out rather than guessing; where a reader would expect the detail, write "Not stated in the source".`
+
 function buildPrompt(
   format: OutputFormat,
   source: string,
@@ -236,9 +245,11 @@ function buildPrompt(
     Professional: 'professional and polished',
     Technical: 'technical and precise with domain terminology',
     'Casual-friendly': 'casual, friendly, and conversational',
-    Academic: 'academic and scholarly with formal citations',
+    // No "formal citations": with only one source to cite, models invent references to fill the ask.
+    Academic: 'academic and scholarly, with a formal register',
   }
-  const toneInstr = `Write in a ${toneMap[tone]} tone.`
+  // Every rule below comes after the format's own structure, so a section the source can't fill is dropped, not invented.
+  const toneInstr = `Write in a ${toneMap[tone]} tone. ${GROUNDING}`
   const schemaInstr = customSchema
     ? `\n\nCustom format instructions (highest priority): ${customSchema}`
     : ''
@@ -291,9 +302,14 @@ ${source}`,
       system: `You are a Twitter/X content strategist. ${toneInstr} Write punchy, viral-optimised content.${schemaInstr}`,
       user: `Write a Twitter/X thread based on this content. Requirements:
 - First tweet: ≤280 characters (the hook)
-- If a thread is warranted, write up to 8 numbered tweets
-- Each tweet ≤280 characters
+- If a thread is warranted, write up to 8 tweets
+- Each tweet ≤280 characters, counting its number and hashtags
 - Add 2-3 hashtags to the final tweet only
+
+Use exactly this layout, so the preview can show each tweet on its own: start every tweet with its number and a slash on a new line, and leave a blank line between tweets. No title, no labels such as "Tweet 1:", and nothing before the first tweet or after the last.
+1/ <hook>
+
+2/ <tweet>
 
 Source content:
 ${source}`,
@@ -301,12 +317,12 @@ ${source}`,
     'Advisory': {
       system: `You are a senior policy analyst. ${toneInstr} Write structured advisories.${schemaInstr}`,
       user: `Generate a structured advisory document from this content. Include:
-1. **ADVISORY NOTICE** header with date
+1. **ADVISORY NOTICE** header with the date from the source ([Date] if it has none)
 2. **Executive Overview** (2-3 sentences)
 3. **Key Findings** (numbered list)
-4. **Risk Assessment** (Low/Medium/High for each finding)
-5. **Recommended Actions** (numbered, prioritised)
-6. **Implementation Timeline** (immediate / 30-day / 90-day)
+4. **Risk Assessment** (Low/Medium/High for each finding, judged only from what the source says)
+5. **Recommended Actions** (numbered, prioritised; only actions the source states or directly implies)
+6. **Implementation Timeline** (only the steps and dates the source gives; leave this section out if it gives none)
 7. **Conclusion**
 
 Source content:
@@ -317,7 +333,7 @@ ${source}`,
       user: `Create infographic content from this material. Provide:
 1. **Infographic Title** (punchy, ≤8 words)
 2. **Subtitle** (one clarifying sentence)
-3. **Key Statistics** (5-7 data points in "number + label" format)
+3. **Key Statistics** (up to 7 figures taken from the source, in "number + label" format; fewer if the source has fewer, never estimated)
 4. **Main Sections** (3-5 sections, each with a headline and 2-3 bullet points)
 5. **Call-to-Action** (bottom banner text)
 6. **Layout Recommendation** (describe the visual flow)
@@ -332,9 +348,9 @@ ${source}`,
 - **EXECUTIVE SUMMARY** (bold title)
 - **Context** (1 paragraph — why this matters)
 - **Key Points** (5-7 bullets, each ≤25 words)
-- **Financial / Strategic Impact** (if applicable)
-- **Decision Required** (clear ask or recommendation)
-- **Next Steps** (3 action items with owners)
+- **Financial / Strategic Impact** (only if the source states it)
+- **Decision Required** (the clear ask or recommendation, if the source calls for one)
+- **Next Steps** (up to 3 actions from the source; name an owner only where the source names one)
 
 Maximum 400 words total.
 
@@ -368,7 +384,7 @@ ${source}`,
 - Meta description (155 characters)
 - Introduction (hook + thesis, 100-150 words)
 - 3-5 main sections with H2 headings
-- Each section: 150-250 words with examples
+- Each section: 150-250 words, with examples drawn from the source
 - Conclusion with takeaway and CTA
 - Suggested tags: 5 keywords
 

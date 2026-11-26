@@ -129,6 +129,7 @@ export function TransformView({ onOpenHistory }: { onOpenHistory?: () => void })
         onDraft: local ? onDraft : undefined,
         content: cfg.content,
         images: cfg.images,
+        scanLanguage: cfg.scanLanguage,
         url: cfg.url,
         formats,
         tone: cfg.tone,
@@ -289,9 +290,9 @@ export function TransformView({ onOpenHistory }: { onOpenHistory?: () => void })
                 <span className="font-medium text-ink-soft">Transform</span>
               </p>
               <h1 className="mt-0.5 truncate text-[15.5px] font-semibold tracking-[-0.01em] text-ink">
-                Find exactly what you need.
+                One official document in. Every citizen-ready format out.
                 <span className="ml-3 hidden text-[13px] font-normal tracking-normal text-ink-mute 2xl:inline">
-                  Sankshep.ai : A gen-AI based Content Transformation Platform
+                  Sankshep.ai, multi-format public content from a single source
                 </span>
               </h1>
             </div>
@@ -366,7 +367,8 @@ function upsertResult(runs: ModelRun[], ref: ModelRef, result: FormatResult): Mo
 function briefKey(cfg: LeftPanelConfig): string {
   return JSON.stringify({
     source: [cfg.inputType, cfg.sourceName, cfg.content, cfg.url ?? ''],
-    images: cfg.images.map((img) => `${img.mimeType}:${img.data.length}:${img.data.slice(0, 48)}:${img.data.slice(-48)}`),
+    // The scan's language changes what OCR reads off the images, so it is part of the source.
+    images: [cfg.images.length ? cfg.scanLanguage : '', ...cfg.images.map((img) => `${img.mimeType}:${img.data.length}:${img.data.slice(0, 48)}:${img.data.slice(-48)}`)],
     voice: [cfg.tone, cfg.customSchema.trim()],
     audience: cfg.audience ? [cfg.audience.name.trim(), cfg.audience.description.trim()] : null,
     engine: [cfg.engine.mode, ...cfg.engine.models.map(refKey)],
