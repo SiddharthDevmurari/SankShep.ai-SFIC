@@ -14,7 +14,8 @@ import { NewsArticle } from './NewsArticle'
 import { StepNumber, toneLabel, type LeftPanelStatus } from './LeftPanel'
 import type { LiveStream, RunContext } from './TransformView'
 import { BrandMark } from '../components/site/SiteChrome'
-import { buildPptx, fileSlug, saveFile, toPlainText, type ExportKind } from '../lib/exporters'
+import { buildPptx, fileSlug, saveFile, toPlainText, toWhatsApp, type ExportKind } from '../lib/exporters'
+import { AnnouncementPreview, isPhone, openLink, ShareMenu, SmsPreview, WhatsAppPreview, type ShareTarget } from './messaging'
 
 /** A banner over the canvas. `error` means the work did not go through; `info` explains how it went. */
 export interface Notice {
@@ -52,6 +53,8 @@ const SHORT_LABEL: Partial<Record<OutputFormat, string>> = {
   'PPT Presentation': 'Slide Deck',
   'Simplified Explanation': 'Simplified',
   'Language Translation': 'Translation',
+  'WhatsApp Message': 'WhatsApp',
+  'Public Announcement': 'Announcement',
 }
 
 function countWords(text: string) {
@@ -65,6 +68,61 @@ const formatOfKey = (key: string) => key.slice(key.indexOf(':') + 1) as OutputFo
 
 /** Compared models are named A, B, C in the order they were picked. */
 const modelLetter = (index: number) => String.fromCharCode(65 + index)
+
+/** mailto: bodies past this are cut off by some mail apps (Outlook on Windows), so long drafts skip email. */
+const MAILTO_MAX = 1800
+
+/**
+ * Where the open draft can be sent. Each target formats the text for its channel: WhatsApp gets
+ * WhatsApp's own marks, X gets the first tweet, and SMS and email get plain text.
+ */
+function buildShareTargets(format: OutputFormat, text: string, onError: (message: string) => void): ShareTarget[] {
+  const plain = toPlainText(text).trim()
+  const targets: ShareTarget[] = [
+    {
+      id: 'whatsapp',
+      label: 'WhatsApp',
+      hint: 'opens a chat to pick',
+      run: () => openLink(`https://wa.me/?text=${encodeURIComponent(toWhatsApp(text, format === 'WhatsApp Message'))}`),
+    },
+  ]
+  if (format === 'Twitter/X Post') {
+    const tweets = splitThread(text)
+    targets.push({
+      id: 'x',
+      label: tweets.length > 1 ? 'Post tweet 1 on X' : 'Post on X',
+      hint: tweets.length > 1 ? `of ${tweets.length}` : 'x.com',
+      run: () => openLink(`https://x.com/intent/post?text=${encodeURIComponent(tweets[0] ?? plain)}`),
+    })
+  }
+  if (format === 'SMS' && isPhone()) {
+    targets.push({ id: 'sms', label: 'Text message', hint: 'messages app', run: () => openLink(`sms:?&body=${encodeURIComponent(plain)}`) })
+  }
+  if (plain.length <= MAILTO_MAX) {
+    targets.push({
+      id: 'email',
+      label: 'Email',
+      hint: 'mail app',
+      run: () => openLink(`mailto:?subject=${encodeURIComponent(format)}&body=${encodeURIComponent(plain)}`),
+    })
+  }
+  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    targets.push({
+      id: 'system',
+      label: 'Other apps',
+      hint: 'system share',
+      run: async () => {
+        try {
+          await navigator.share({ title: format, text: format === 'WhatsApp Message' ? text.trim() : plain })
+        } catch (err) {
+          // Closing the share sheet rejects with AbortError: that's a choice, not a failure.
+          if ((err as { name?: string } | null)?.name !== 'AbortError') onError('This device couldn’t open its share sheet. Copy the draft instead.')
+        }
+      },
+    })
+  }
+  return targets
+}
 
 export function RightPanel({ runs, runContext, parsedSource, tone, generating, selectedFormats, notice, onDismissNotice, status, onStop, canvasId, pendingFormats, stream }: Props) {
   const comparing = runs.length > 1
@@ -285,6 +343,8 @@ export function RightPanel({ runs, runContext, parsedSource, tone, generating, s
     <KeyConsentDialog error={keyConsent.error} onUseShared={acceptSharedKey} onCancel={() => setKeyConsent(null)} />
   )
 
+  const shareTargets = currentTab && activeResult?.output ? buildShareTargets(currentTab, activeResult.output, (text) => setLocalNotice({ text, kind: 'error' })) : []
+
   const exportOptions: { kind: ExportKind; label: string; hint: string }[] = [
     ...(currentTab === 'PPT Presentation' ? [{ kind: 'pptx' as const, label: 'PowerPoint', hint: '.pptx' }] : []),
     { kind: 'md', label: 'Markdown', hint: '.md' },
@@ -479,6 +539,7 @@ export function RightPanel({ runs, runContext, parsedSource, tone, generating, s
           <IconButton label={copied ? 'Copied' : 'Copy'} onClick={handleCopy}>
             {copied ? <Check className="h-4 w-4 text-green-600" /> : <Copy className="h-4 w-4" />}
           </IconButton>
+          <ShareMenu targets={shareTargets} disabled={!output || isError} />
           <DownloadMenu options={exportOptions} onPick={handleExport} disabled={!output || isError} />
         </div>
         )}
@@ -596,7 +657,9 @@ export function RightPanel({ runs, runContext, parsedSource, tone, generating, s
               <article className="sk-sheet mx-auto max-w-[900px] rounded-2xl bg-white px-7 py-10 sm:px-14 sm:py-14">
                 <header className="mb-8 border-b border-hair pb-7">
                   <p className="text-[12.5px] font-semibold text-ink-mute">
-                    Draft · {toneLabel(tone).toLowerCase()}{runContext?.audience && <> · for {runContext.audience.name}</>}
+                    Draft · {toneLabel(tone).toLowerCase()}
+                    {runContext && runContext.outputLanguage !== 'English' && currentTab !== 'Language Translation' && <> · in {runContext.outputLanguage}</>}
+                    {runContext?.audience && <> · for {runContext.audience.name}</>}
                   </p>
                   <h2 className="mt-3 font-display text-[clamp(1.9rem,3vw,2.6rem)] font-bold text-ink">{currentTab}</h2>
                   <p className="mt-4 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11.5px] text-ink-mute">
@@ -746,7 +809,7 @@ function IconButton({ label, onClick, active, className = '', children }: {
       onClick={onClick}
       title={label}
       aria-label={label}
-      className={`flex h-10 w-10 items-center justify-center rounded-full ring-1 transition-all duration-200 hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/25 active:translate-y-0 ${
+      className={`flex h-11 w-11 items-center justify-center rounded-full ring-1 lg:h-10 lg:w-10 transition-all duration-200 hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/25 active:translate-y-0 ${
         active ? 'bg-ink text-paper ring-ink' : 'bg-white text-ink-soft ring-hair hover:text-ink hover:ring-ink/20'
       } ${className}`}
     >
@@ -794,7 +857,7 @@ function DownloadMenu({ options, onPick, disabled }: {
         aria-expanded={open}
         title="Download"
         aria-label="Download"
-        className={`flex h-10 w-10 items-center justify-center rounded-full ring-1 transition-all duration-200 hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/25 active:translate-y-0 disabled:pointer-events-none disabled:opacity-40 ${
+        className={`flex h-11 w-11 items-center justify-center rounded-full ring-1 lg:h-10 lg:w-10 transition-all duration-200 hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/25 active:translate-y-0 disabled:pointer-events-none disabled:opacity-40 ${
           open ? 'bg-ink text-paper ring-ink' : 'bg-white text-ink-soft ring-hair hover:text-ink hover:ring-ink/20'
         }`}
       >
@@ -831,6 +894,9 @@ function MockupView({ format, content }: { format: OutputFormat; content: string
   if (!content) return <p className="text-center text-[13px] text-ink-mute">No content yet.</p>
 
   if (format === 'News Article') return <NewsArticle text={content} className="px-8 py-10 sm:px-12 sm:py-12" />
+  if (format === 'WhatsApp Message') return <WhatsAppPreview content={content} />
+  if (format === 'SMS') return <SmsPreview content={content} />
+  if (format === 'Public Announcement') return <AnnouncementPreview content={content} />
 
   if (format === 'Twitter/X Post') {
     const tweets = splitThread(content)

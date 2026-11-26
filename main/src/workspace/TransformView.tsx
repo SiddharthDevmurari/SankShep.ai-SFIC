@@ -14,6 +14,8 @@ export interface RunContext {
   engine: EngineConfig
   audience: Audience | null
   imageReadBy: string | null
+  /** The language the drafts were written in. */
+  outputLanguage: string
 }
 
 export function TransformView({ onOpenHistory }: { onOpenHistory?: () => void }) {
@@ -135,6 +137,7 @@ export function TransformView({ onOpenHistory }: { onOpenHistory?: () => void })
         tone: cfg.tone,
         customSchema: cfg.customSchema,
         targetLanguage: cfg.targetLanguage,
+        outputLanguage: cfg.outputLanguage,
         audience: cfg.audience,
         engine: cfg.engine,
         signal: controller.signal,
@@ -154,7 +157,7 @@ export function TransformView({ onOpenHistory }: { onOpenHistory?: () => void })
         const added = fresh.find((r) => refKey(r.ref) === refKey(run.ref))
         return added ? { ...run, results: { ...run.results, ...added.results } } : run
       }))
-      setRunContext((prev) => ({ engine: cfg.engine, audience: cfg.audience, imageReadBy: output.imageReadBy ?? prev?.imageReadBy ?? null }))
+      setRunContext((prev) => ({ engine: cfg.engine, audience: cfg.audience, imageReadBy: output.imageReadBy ?? prev?.imageReadBy ?? null, outputLanguage: cfg.outputLanguage }))
       canvasBrief.current = {
         key: briefKey(cfg),
         // The language the canvas's translation is in: it changes only when a translation was (re)written.
@@ -369,7 +372,8 @@ function briefKey(cfg: LeftPanelConfig): string {
     source: [cfg.inputType, cfg.sourceName, cfg.content, cfg.url ?? ''],
     // The scan's language changes what OCR reads off the images, so it is part of the source.
     images: [cfg.images.length ? cfg.scanLanguage : '', ...cfg.images.map((img) => `${img.mimeType}:${img.data.length}:${img.data.slice(0, 48)}:${img.data.slice(-48)}`)],
-    voice: [cfg.tone, cfg.customSchema.trim()],
+    // A draft in Gujarati is a different draft from the same one in English.
+    voice: [cfg.tone, cfg.customSchema.trim(), cfg.outputLanguage],
     audience: cfg.audience ? [cfg.audience.name.trim(), cfg.audience.description.trim()] : null,
     engine: [cfg.engine.mode, ...cfg.engine.models.map(refKey)],
   })

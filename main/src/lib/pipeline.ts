@@ -30,6 +30,9 @@ export type OutputFormat =
   | 'Blog Post'
   | 'Simplified Explanation'
   | 'Language Translation'
+  | 'WhatsApp Message'
+  | 'SMS'
+  | 'Public Announcement'
   | 'Custom Format'
 
 export type ToneOption = 'Professional' | 'Technical' | 'Casual-friendly' | 'Academic'
@@ -74,6 +77,8 @@ export interface PipelineInput {
   tone: ToneOption
   customSchema?: string
   targetLanguage?: string  // for Language Translation
+  /** The language every other draft is written in (a name from lib/languages.ts); English when unset. */
+  outputLanguage?: string
   audience?: Audience | null
   engine: EngineConfig
   /** Aborting it stops the run: drafts already written come back, the rest come back `stopped`. */
@@ -417,6 +422,57 @@ ${targetLanguage === 'English' ? '' : `- Write in the ${targetLanguage ?? 'Hindi
 Text to translate:
 ${source}`,
     },
+    'WhatsApp Message': {
+      system: `You write public-service messages that government offices, health workers and NGOs forward to citizens on WhatsApp. ${toneInstr} The message must be clear on a small phone screen and safe to forward.${schemaInstr}`,
+      user: `Write one WhatsApp message based on this content, ready to forward to citizens and community groups.
+
+Rules:
+- 60-180 words in short lines, readable on a phone
+- First line: a short bold title in WhatsApp style, e.g. *Heatwave alert: Ahmedabad*
+- Then what is happening, when and where, in one or two short lines
+- Then what people should do, as a short list, each line starting with "• "
+- Then the helpline numbers, websites or offices to contact, only those the source gives
+- Last line: who issued it, only if the source names the office or department
+- WhatsApp formatting only: *bold* with single asterisks, _italic_ with underscores. No "#" headings, no **double asterisks**, no tables
+- At most 3 emoji, only where they help a reader scan (for example ⚠️ before a warning); none is fine
+- No chain-message lines such as "forward to everyone", and no links the source doesn't give
+
+Source content:
+${source}`,
+    },
+    'SMS': {
+      system: `You write bulk SMS alerts that government departments send to citizens' phones, including basic feature phones. ${toneInstr}${schemaInstr}`,
+      user: `Write one SMS alert based on this content.
+
+Rules:
+- In English: at most 160 characters, so it is delivered as a single SMS
+- In an Indian-language script: at most 134 characters (such SMS travel in parts of 67 characters, so this keeps it to two parts)
+- Lead with the alert or the action, then the key date or time, then one helpline number or website from the source; when it gives several, an emergency number comes before an advice line
+- Plain text only: no emoji, no Markdown, no line breaks, no hashtags
+- Short forms are fine (e.g. "Govt", "Apr"), but keep every number exactly as in the source
+- End with a short sender name only if the source names the office, e.g. "-AMC"
+- Output only the SMS text, nothing before or after it
+
+Source content:
+${source}`,
+    },
+    'Public Announcement': {
+      system: `You write public announcements that are read aloud: by a village crier (munadi), from a loudspeaker van, at a gram sabha, on a PA system or on community radio. ${toneInstr} Listeners can't read it again, so it must be simple, spoken and repeated.${schemaInstr}`,
+      user: `Write a public announcement script based on this content, to be read aloud.
+
+Rules:
+- 45-90 seconds at a calm reading pace (about 110-220 words)
+- Open with an attention call, such as "Attention please, attention please.", then say who is making the announcement if the source names the office
+- Short spoken sentences, one idea each; no abbreviations, symbols or brackets a reader would stumble over
+- Say each phone number digit by digit as it is spoken, with the digits in brackets the first time, e.g. "one-zero-eight (108)"
+- Give the key facts (what, when, where, who is affected), then what people must do
+- At the end, repeat the most important action and the helpline number once more
+- Mark natural pauses with [pause]
+- Plain lines only: no headings, bullets or Markdown
+
+Source content:
+${source}`,
+    },
     'Custom Format': {
       system: `You are a content generation expert. ${toneInstr} Follow the user's custom format instructions exactly and completely.`,
       user: `Generate content from the source below, following these custom instructions precisely:
@@ -453,6 +509,31 @@ About these readers: ${traits}` : ''}
 ${rules}`
 }
 
+/** Layout markers each format's preview or export reads, which must stay as written in any language. */
+const KEEP_MARKERS: Partial<Record<OutputFormat, string>> = {
+  'PPT Presentation': 'Keep the slide markers "## Slide N:", "**Speaker notes:**" and "**Visual:**" in English exactly as shown, so the deck can still be exported; write everything after them in the chosen language.',
+  'Twitter/X Post': 'Keep the tweet numbers ("1/", "2/") as they are. Hashtags may stay in English.',
+  'Public Announcement': 'Keep the "[pause]" marker as it is.',
+}
+
+/**
+ * Writes a draft straight into the chosen language, so an Advisory or a WhatsApp message comes out in
+ * Gujarati without a separate translation step. Translation itself has its own target language.
+ */
+function languageInstruction(format: OutputFormat, language?: string) {
+  if (!language || language === 'English' || format === 'Language Translation') return ''
+  const script = language === 'Urdu' ? ' (Nastaliq/Arabic script)' : language === 'Punjabi' ? ' (Gurmukhi)' : ''
+  return `
+
+OUTPUT LANGUAGE: write the entire draft in ${language}, in the ${language} script${script}, never in Latin letters. Translate headings and labels too. Use the simple, everyday ${language} people speak, not formal or literary words; where people know an English term better (a scheme name, "ORS", "helpline"), keep it in brackets after the ${language} word. Keep every number, date, amount and phone number in 0-9 digits exactly as in the source, and keep names of people, offices, schemes and websites as the source writes them.${KEEP_MARKERS[format] ? ` ${KEEP_MARKERS[format]}` : ''}`
+}
+
+/**
+ * Output tokens per draft. Indian scripts take two to four times the tokens of English for the same
+ * text, so a draft in one of them gets more room before it is cut off.
+ */
+const draftTokens = (language?: string) => (language && language !== 'English' ? 4096 : 2048)
+
 async function formatNode(
   format: OutputFormat,
   parsedSource: string,
@@ -478,11 +559,11 @@ async function formatNode(
       const result = await chat(
         ref,
         [
-          { role: 'system', content: system + audienceInstruction(input.audience) },
+          { role: 'system', content: system + audienceInstruction(input.audience) + languageInstruction(format, input.outputLanguage) },
           { role: 'user', content: user },
         ],
         input.engine.keys,
-        { maxTokens: 2048, temperature: 0.72, signal: input.signal, onText },
+        { maxTokens: draftTokens(input.outputLanguage), temperature: 0.72, signal: input.signal, onText },
       )
       return { format, output: result.content, status: 'success', model: result.model, provider: ref.provider }
     } catch (err) {
@@ -689,7 +770,7 @@ export async function regenerateFormat(
             context === 'full'
               ? ' Use the original source for any facts, figures or sections the instructions ask for, and do not invent details that are not in it.'
               : ' Work only from the current content: keep its facts as they are and do not add new ones.'
-          } Output only the updated content, no meta-commentary.${audienceInstruction(audience, { translation: format === 'Language Translation' })}`,
+          } Keep the content in the language and script it is written in, unless the instructions ask for another. Output only the updated content, no meta-commentary.${audienceInstruction(audience, { translation: format === 'Language Translation' })}`,
         },
         {
           role: 'user',
@@ -697,8 +778,9 @@ export async function regenerateFormat(
         },
       ],
       keys,
-      // A refined translation is rewritten whole, so it needs the translation's room, not a draft's.
-      { maxTokens: format === 'Language Translation' ? TRANSLATION_MAX_TOKENS : 2048, temperature: 0.65, signal, onText },
+      // A refined translation is rewritten whole, so it needs the translation's room, not a draft's; so does a
+      // draft written in an Indian script or Urdu, which takes more tokens than English.
+      { maxTokens: format === 'Language Translation' || /[ऀ-෿؀-ۿ]/.test(currentOutput) ? TRANSLATION_MAX_TOKENS : 2048, temperature: 0.65, signal, onText },
     )
     return { format, output: result.content, status: 'success', model: result.model, provider: ref.provider }
   } catch (err) {

@@ -1,7 +1,7 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
 import {
   AlignLeft, AtSign, Check, ChartPie, ChevronDown, Clapperboard, Eye, EyeOff, FileText, Globe, Languages,
-  Lightbulb, Link2, Lock, Newspaper, PenLine, Plus, Presentation, ShieldAlert, Square, Upload, X,
+  Lightbulb, Link2, Lock, Megaphone, MessageCircle, Newspaper, PenLine, Plus, Presentation, ShieldAlert, Smartphone, Square, Upload, X,
 } from 'lucide-react'
 import { AUDIENCE_PRESETS, type Audience, type EngineConfig, type EngineMode, type OutputFormat, type ToneOption } from '../lib/pipeline'
 import type { InputType } from '../lib/activity'
@@ -31,6 +31,8 @@ export interface LeftPanelConfig {
   tone: ToneOption
   customSchema: string
   targetLanguage: string
+  /** The language every draft other than Translation is written in. */
+  outputLanguage: string
   inputType: InputType
   sourceName: string | null
   audience: Audience | null
@@ -59,6 +61,10 @@ export const ALL_FORMATS: { label: OutputFormat; short: string; desc: string; ic
   { label: 'Executive Summary', short: 'Executive Summary', desc: 'C-suite brief', icon: FileText },
   { label: 'News Article', short: 'News Article', desc: 'Press-ready report', icon: Newspaper },
   { label: 'Twitter/X Post', short: 'X / Twitter', desc: 'Hook + thread', icon: AtSign },
+  // Citizen channels: what a district office or PHC actually sends out.
+  { label: 'WhatsApp Message', short: 'WhatsApp', desc: 'Forward-ready message', icon: MessageCircle },
+  { label: 'SMS', short: 'SMS', desc: 'Alert for any phone', icon: Smartphone },
+  { label: 'Public Announcement', short: 'Announcement', desc: 'Read-aloud script', icon: Megaphone },
   { label: 'Video', short: 'Video', desc: 'Script & storyboard', icon: Clapperboard },
   { label: 'PPT Presentation', short: 'Slide Deck', desc: 'Slides + notes', icon: Presentation },
   { label: 'Blog Post', short: 'Blog Post', desc: 'SEO long-form', icon: PenLine },
@@ -190,6 +196,8 @@ export function LeftPanel({ onGenerate, onStop, generating, onStatusChange }: Pr
   const [tone, setTone] = useState<ToneOption>('Professional')
   const [customSchema, setCustomSchema] = useState('')
   const [targetLanguage, setTargetLanguage] = useState('Hindi')
+  // The language every draft other than Translation is written in.
+  const [outputLanguage, setOutputLanguage] = useState('English')
   const [formError, setFormError] = useState<string | null>(null)
 
   // 04 Audience: a preset name, 'custom', `saved:<name>` for a profile saved to the account, or null
@@ -478,7 +486,7 @@ export function LeftPanel({ onGenerate, onStop, generating, onStatusChange }: Pr
       : inputMode === 'file' ? uploadedFile?.name ?? null
       : null
     onGenerate({
-      content, images: sourceImages, scanLanguage, url: url || undefined, formats, tone, customSchema, targetLanguage, inputType: inputMode, sourceName, audience,
+      content, images: sourceImages, scanLanguage, url: url || undefined, formats, tone, customSchema, targetLanguage, outputLanguage, inputType: inputMode, sourceName, audience,
       // No keys in Private mode: nothing is sent to a provider.
       engine: local ? { mode: 'single', models: selectedRefs, keys: {} } : { mode: engineMode, models: selectedRefs, keys },
     })
@@ -820,7 +828,7 @@ export function LeftPanel({ onGenerate, onStop, generating, onStatusChange }: Pr
           </Step>
 
           {/* ── 03 Voice ───────────────────────────────────────────────────── */}
-          <Step id={STEP_IDS.voice} n="03" title="Voice" hint="Tone applies to every draft.">
+          <Step id={STEP_IDS.voice} n="03" title="Voice" hint="Tone and language apply to every draft.">
             <div role="radiogroup" aria-label="Tone" className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-2">
               {TONES.map(({ value, note }) => {
                 const active = tone === value
@@ -840,6 +848,28 @@ export function LeftPanel({ onGenerate, onStop, generating, onStatusChange }: Pr
                   </button>
                 )
               })}
+            </div>
+            {/* Drafts written straight in the reader's language, instead of in English and translated after. */}
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-xl border border-line bg-white px-3.5 py-2.5">
+              <div className="min-w-0 flex-1 basis-40">
+                <label htmlFor="ws-output-language" className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
+                  <Languages className="h-4 w-4" aria-hidden /> Write drafts in
+                </label>
+                <p id="ws-output-language-hint" className="text-[12px] leading-snug text-ink-mute">
+                  {showLangField ? 'Every format except Translation, which uses its own language.' : 'Every format is written directly in this language.'}
+                </p>
+              </div>
+              <select
+                id="ws-output-language"
+                aria-describedby="ws-output-language-hint"
+                value={outputLanguage}
+                onChange={(e) => setOutputLanguage(e.target.value)}
+                className="h-11 min-w-0 max-w-full rounded-lg border border-line bg-paper-deep px-2.5 text-[13px] font-medium text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+              >
+                {LANGUAGES.map((l) => (
+                  <option key={l.code} value={l.name}>{l.code === 'en' ? 'English' : `${l.name} (${l.native})`}</option>
+                ))}
+              </select>
             </div>
           </Step>
 
@@ -1117,7 +1147,10 @@ export function LeftPanel({ onGenerate, onStop, generating, onStatusChange }: Pr
               value={outputCount === 0 ? 'None chosen' : `${outputCount} ${outputCount === 1 ? 'format' : 'formats'}`}
               missing={outputCount === 0}
             />
-            <SummaryCell label="Voice" value={`${toneLabel(tone)}${audienceLabel ? ` · ${audienceLabel}` : ''}${showLangField ? ` · ${targetLanguage}` : ''}`} />
+            <SummaryCell
+              label="Voice"
+              value={`${toneLabel(tone)}${outputLanguage !== 'English' ? ` · in ${outputLanguage}` : ''}${audienceLabel ? ` · ${audienceLabel}` : ''}${showLangField ? ` · translated to ${targetLanguage}` : ''}`}
+            />
             <SummaryCell label="Engine" value={engineIssue ?? engineLabel} missing={!!engineIssue} />
           </dl>
         </div>

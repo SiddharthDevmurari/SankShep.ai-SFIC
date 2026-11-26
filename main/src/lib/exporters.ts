@@ -50,6 +50,40 @@ export function toPlainText(md: string) {
     .trim() + '\n'
 }
 
+/**
+ * Markdown → WhatsApp's own formatting, for sharing a draft there: headings and **bold** become
+ * *bold*, *italics* become _italics_, bullets become "• ", tables become rows of cells, and links
+ * show their address. A draft already in WhatsApp style (single *asterisks*) is left as it is.
+ */
+export function toWhatsApp(md: string, alreadyWhatsApp = false) {
+  // Trailing spaces are Markdown's line-break marks; in a chat they are just stray spaces.
+  if (alreadyWhatsApp) return md.split('\n').map((line) => line.trimEnd()).join('\n').trim()
+  const BOLD = '\u0001'
+  return md
+    .split('\n')
+    .filter((line) => !/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(line)) // table divider rows
+    .filter((line) => !/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) // horizontal rules
+    .map((line) => {
+      const heading = /^\s{0,3}#{1,6}\s+(.*)$/.exec(line)
+      let l = heading ? `**${heading[1].replace(/\*\*/g, '').trim()}**` : line
+      l = l.replace(/^(\s*)[-*+]\s+/, '$1• ')
+      if (/^\s*\|.*\|\s*$/.test(l)) l = l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim()).join(' | ')
+      return l
+        .replace(/<br\s*\/?>/gi, ' ')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+        .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '$1 ($2)')
+        // Bold is parked on a marker first, so the italics rule below can't read its asterisks.
+        .replace(/(\*\*|__)(.+?)\1/g, `${BOLD}$2${BOLD}`)
+        .replace(/(^|[^*\w])\*([^*\n]+)\*(?=[^*\w]|$)/g, '$1_$2_')
+        .replace(/`([^`]+)`/g, '$1')
+        .split(BOLD).join('*')
+        .trimEnd()
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
 /* ─── Slide deck → PowerPoint ─────────────────────────────────────────────── */
 
 export interface Slide {
